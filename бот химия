@@ -1,0 +1,1080 @@
+# ============ CHEMISTRY GAME BOT - ВСЕ В ОДНОМ ФАЙЛЕ ============
+import logging
+import sqlite3
+import json
+import random
+import string
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler, 
+    MessageHandler, filters, ContextTypes, ConversationHandler
+)
+
+# ============ КОНФИГУРАЦИЯ ============
+GAME_MODES = {
+    'quick': {'name': '⚡ Быстрая', 'target': 20, 'cards': 6},
+    'standard': {'name': '🏆 Стандартная', 'target': 50, 'cards': 5},
+    'advanced': {'name': '🧠 Продвинутая', 'target': 100, 'cards': 4}
+}
+
+ELEMENTS = {
+    'H': {'name': 'Водород', 'rarity': 'common'},
+    'O': {'name': 'Кислород', 'rarity': 'common'},
+    'C': {'name': 'Углерод', 'rarity': 'common'},
+    'N': {'name': 'Азот', 'rarity': 'common'},
+    'Cl': {'name': 'Хлор', 'rarity': 'common'},
+    'Na': {'name': 'Натрий', 'rarity': 'common'},
+    'Ca': {'name': 'Кальций', 'rarity': 'common'},
+    'Fe': {'name': 'Железо', 'rarity': 'uncommon'},
+    'Mg': {'name': 'Магний', 'rarity': 'uncommon'},
+    'S': {'name': 'Сера', 'rarity': 'common'}
+}
+
+COMPOUNDS = {
+    'H2O': {'name': 'Вода', 'elements': [('H',2), ('O',1)], 'points': 3},
+    'CO2': {'name': 'Углекислый газ', 'elements': [('C',1), ('O',2)], 'points': 4},
+    'NaCl': {'name': 'Поваренная соль', 'elements': [('Na',1), ('Cl',1)], 'points': 3},
+    'CH4': {'name': 'Метан', 'elements': [('C',1), ('H',4)], 'points': 5},
+    'HCl': {'name': 'Соляная кислота', 'elements': [('H',1), ('Cl',1)], 'points': 3},
+    'FeS': {'name': 'Сульфид железа', 'elements': [('Fe',1), ('S',1)], 'points': 4},
+    'NaOH': {'name': 'Гидроксид натрия', 'elements': [('Na',1), ('O',1), ('H',1)], 'points': 5},
+    'CaO': {'name': 'Оксид кальция', 'elements': [('Ca',1), ('O',1)], 'points': 3},
+    'MgO': {'name': 'Оксид магния', 'elements': [('Mg',1), ('O',1)], 'points': 3}
+}
+
+MAX_HAND_SIZE = 10
+MAX_FLASK_SIZE = 5
+FLASK_COUNT = 3
+ADMIN_ID = 5018122262
+
+# ⚠️ ВАШ ТОКЕН (исправленный)
+import os
+BOT_TOKEN = os.getenv('BOT_TOKEN') # ✅ Бот будет искать токен в настройках хостинга
+
+# Проверка на случай, если переменную не задали
+if not BOT_TOKEN:
+    print("❌ ОШИБКА: Переменная окружения 'BOT_TOKEN' не установлена!")
+    exit(1)
+
+# ============ БАЗА ДАННЫХ ============
+def init_db():
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS games (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT UNIQUE NOT NULL,
+            name TEXT DEFAULT "Химическая комната",
+            creator_id INTEGER NOT NULL,
+            players TEXT DEFAULT '[]',
+            target_score INTEGER DEFAULT 50,
+            state TEXT DEFAULT 'waiting',
+            is_private BOOLEAN DEFAULT 0,
+            deck TEXT DEFAULT '[]',
+            current_player INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS player_cards (
+            game_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            card TEXT NOT NULL
+        )
+    ''')
+    
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS flasks (
+            game_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            flask_index INTEGER DEFAULT 0,
+            elements TEXT DEFAULT '[]'
+        )
+    ''')
+    
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS scores (
+            game_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            score INTEGER DEFAULT 0,
+            PRIMARY KEY (game_id, user_id)
+        )
+    ''')
+    
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS element_images (
+            element TEXT PRIMARY KEY,
+            telegram_file_id TEXT,
+            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    conn.commit()
+    conn.close()
+    print("✅ База данных готова!")
+
+def generate_room_code():
+    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+
+def create_game(creator_id, game_name="Химическая комната", is_private=False, mode='standard'):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    
+    code = generate_room_code()
+    cursor.execute("SELECT id FROM games WHERE code = ?", (code,))
+    while cursor.fetchone():
+        code = generate_room_code()
+        cursor.execute("SELECT id FROM games WHERE code = ?", (code,))
+    
+    deck = []
+    for element in ELEMENTS.keys():
+        deck.extend([element] * 8)
+    random.shuffle(deck)
+    
+    mode_data = GAME_MODES.get(mode, GAME_MODES['standard'])
+    
+    cursor.execute('''
+        INSERT INTO games (code, name, creator_id, players, target_score, is_private, deck)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ''', (code, game_name, creator_id, json.dumps([creator_id]), mode_data['target'], 1 if is_private else 0, json.dumps(deck)))
+    
+    game_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    
+    return game_id, code
+
+def get_public_games():
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT id, code, name, creator_id, players, state, target_score
+        FROM games 
+        WHERE is_private = 0 AND state = 'waiting'
+        ORDER BY created_at DESC
+        LIMIT 10
+    ''')
+    games = []
+    for row in cursor.fetchall():
+        players = json.loads(row[4])
+        games.append({
+            'id': row[0],
+            'code': row[1],
+            'name': row[2],
+            'creator_id': row[3],
+            'player_count': len(players),
+            'state': row[5],
+            'target': row[6]
+        })
+    conn.close()
+    return games
+
+def join_game_by_code(user_id, code):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    
+    cursor.execute('SELECT id, players, state FROM games WHERE code = ?', (code.upper(),))
+    result = cursor.fetchone()
+    
+    if not result:
+        conn.close()
+        return None, "❌ Комната не найдена"
+    
+    game_id, players_json, state = result
+    players = json.loads(players_json)
+    
+    if state != 'waiting':
+        conn.close()
+        return None, "❌ Игра уже началась"
+    
+    if user_id in players:
+        conn.close()
+        return None, "⚠️ Вы уже в этой игре"
+    
+    if len(players) >= 6:
+        conn.close()
+        return None, "❌ Комната заполнена"
+    
+    players.append(user_id)
+    cursor.execute('UPDATE games SET players = ? WHERE id = ?', (json.dumps(players), game_id))
+    conn.commit()
+    conn.close()
+    
+    return game_id, f"✅ Вы присоединились к комнате {code}"
+
+def get_game_info(game_id):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM games WHERE id = ?', (game_id,))
+    columns = [desc[0] for desc in cursor.description]
+    result = cursor.fetchone()
+    conn.close()
+    
+    if result:
+        game_dict = dict(zip(columns, result))
+        for field in ['players', 'deck']:
+            if game_dict.get(field):
+                game_dict[field] = json.loads(game_dict[field])
+        return game_dict
+    return None
+
+def get_player_cards(game_id, user_id):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT card FROM player_cards WHERE game_id = ? AND user_id = ?', (game_id, user_id))
+    cards = [row[0] for row in cursor.fetchall()]
+    conn.close()
+    return cards
+
+def draw_card(game_id, user_id):
+    game = get_game_info(game_id)
+    if not game or not game.get('deck'):
+        return None
+    
+    deck = game['deck']
+    if not deck:
+        return None
+    
+    card = deck.pop(0)
+    
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    
+    cursor.execute('INSERT INTO player_cards (game_id, user_id, card) VALUES (?, ?, ?)', (game_id, user_id, card))
+    cursor.execute('UPDATE games SET deck = ? WHERE id = ?', (json.dumps(deck), game_id))
+    
+    conn.commit()
+    conn.close()
+    return card
+
+def add_to_flask(game_id, user_id, flask_index, element):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    
+    cursor.execute('SELECT elements FROM flasks WHERE game_id = ? AND user_id = ? AND flask_index = ?', 
+                   (game_id, user_id, flask_index))
+    result = cursor.fetchone()
+    
+    if result:
+        elements = json.loads(result[0])
+        if len(elements) >= 5:
+            conn.close()
+            return False
+        elements.append(element)
+        cursor.execute('UPDATE flasks SET elements = ? WHERE game_id = ? AND user_id = ? AND flask_index = ?',
+                       (json.dumps(elements), game_id, user_id, flask_index))
+    else:
+        elements = [element]
+        cursor.execute('INSERT INTO flasks (game_id, user_id, flask_index, elements) VALUES (?, ?, ?, ?)',
+                       (game_id, user_id, flask_index, json.dumps(elements)))
+    
+    cursor.execute('DELETE FROM player_cards WHERE game_id = ? AND user_id = ? AND card = ? LIMIT 1',
+                   (game_id, user_id, element))
+    
+    conn.commit()
+    conn.close()
+    return True
+
+def get_flasks(game_id, user_id):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT flask_index, elements FROM flasks WHERE game_id = ? AND user_id = ? ORDER BY flask_index',
+                   (game_id, user_id))
+    
+    flasks = {}
+    for row in cursor.fetchall():
+        flasks[row[0]] = json.loads(row[1])
+    
+    conn.close()
+    return flasks
+
+def clear_flask(game_id, user_id, flask_index):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM flasks WHERE game_id = ? AND user_id = ? AND flask_index = ?',
+                   (game_id, user_id, flask_index))
+    conn.commit()
+    conn.close()
+
+def update_score(game_id, user_id, points):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    
+    cursor.execute('SELECT score FROM scores WHERE game_id = ? AND user_id = ?', (game_id, user_id))
+    result = cursor.fetchone()
+    
+    if result:
+        new_score = result[0] + points
+        cursor.execute('UPDATE scores SET score = ? WHERE game_id = ? AND user_id = ?',
+                       (new_score, game_id, user_id))
+    else:
+        cursor.execute('INSERT INTO scores (game_id, user_id, score) VALUES (?, ?, ?)',
+                       (game_id, user_id, points))
+    
+    conn.commit()
+    conn.close()
+    return True
+
+def get_score(game_id, user_id):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT score FROM scores WHERE game_id = ? AND user_id = ?', (game_id, user_id))
+    result = cursor.fetchone()
+    conn.close()
+    return result[0] if result else 0
+
+def update_element_image(element, telegram_file_id):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT OR REPLACE INTO element_images (element, telegram_file_id)
+        VALUES (?, ?)
+    ''', (element, telegram_file_id))
+    conn.commit()
+    conn.close()
+
+def get_element_image(element):
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT telegram_file_id FROM element_images WHERE element = ?', (element,))
+    result = cursor.fetchone()
+    conn.close()
+    return result[0] if result else None
+
+def get_all_elements_with_images():
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT element, telegram_file_id FROM element_images')
+    results = cursor.fetchall()
+    conn.close()
+    
+    elements = {}
+    for element, file_id in results:
+        elements[element] = file_id
+    return elements
+
+def start_game(game_id):
+    game = get_game_info(game_id)
+    if not game or game['state'] != 'waiting':
+        return False
+    
+    players = game['players']
+    if len(players) < 2:
+        return False
+    
+    mode = 'standard'
+    start_cards = GAME_MODES[mode]['cards']
+    deck = game['deck']
+    
+    conn = sqlite3.connect('chemistry_game.db')
+    cursor = conn.cursor()
+    
+    for player_id in players:
+        player_cards = deck[:start_cards]
+        deck = deck[start_cards:]
+        
+        for card in player_cards:
+            cursor.execute('INSERT INTO player_cards (game_id, user_id, card) VALUES (?, ?, ?)',
+                           (game_id, player_id, card))
+    
+    cursor.execute('UPDATE games SET state = "started", deck = ?, current_player = ? WHERE id = ?',
+                   (json.dumps(deck), players[0], game_id))
+    
+    conn.commit()
+    conn.close()
+    return True
+
+# ============ КНОПКИ И ИНТЕРФЕЙС ============
+def main_menu_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("🎮 Создать игру", callback_data='main_create')],
+        [InlineKeyboardButton("🔍 Найти комнаты", callback_data='main_browse')],
+        [InlineKeyboardButton("🔑 Присоединиться по коду", callback_data='main_join_code')],
+        [InlineKeyboardButton("📚 Правила", callback_data='main_rules'),
+         InlineKeyboardButton("❓ Помощь", callback_data='main_help')]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def admin_menu_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("🖼️ Управление картинками", callback_data='admin_images')],
+        [InlineKeyboardButton("📊 Статистика", callback_data='admin_stats')],
+        [InlineKeyboardButton("🔄 Обновить", callback_data='admin_refresh')],
+        [InlineKeyboardButton("🔙 В главное меню", callback_data='main_menu')]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def admin_elements_keyboard():
+    keyboard = []
+    row = []
+    
+    elements = list(ELEMENTS.keys())
+    for i, element in enumerate(elements):
+        element_name = ELEMENTS[element]['name']
+        button_text = f"{element} ({element_name})"
+        row.append(InlineKeyboardButton(button_text, callback_data=f'admin_img_{element}'))
+        
+        if len(row) == 2 or i == len(elements) - 1:
+            keyboard.append(row)
+            row = []
+    
+    keyboard.append([InlineKeyboardButton("🔙 Назад", callback_data='admin_back')])
+    return InlineKeyboardMarkup(keyboard)
+
+def game_mode_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("⚡ Быстрая (20 очков)", callback_data='mode_quick')],
+        [InlineKeyboardButton("🏆 Стандартная (50 очков)", callback_data='mode_standard')],
+        [InlineKeyboardButton("🧠 Продвинутая (100 очков)", callback_data='mode_advanced')],
+        [InlineKeyboardButton("🔙 Назад", callback_data='back_main')]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def privacy_keyboard():
+    keyboard = [
+        [InlineKeyboardButton("🌍 Публичная (в списке)", callback_data='privacy_public')],
+        [InlineKeyboardButton("🔒 Приватная (только по коду)", callback_data='privacy_private')],
+        [InlineKeyboardButton("🔙 Назад", callback_data='back_modes')]
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+def game_lobby_keyboard(game_id, is_creator=False, in_game=False):
+    keyboard = []
+    
+    if is_creator and not in_game:
+        keyboard.append([InlineKeyboardButton("▶️ Начать игру", callback_data=f'lobby_start_{game_id}')])
+    
+    if not in_game:
+        keyboard.append([InlineKeyboardButton("📋 Показать код", callback_data=f'lobby_code_{game_id}'),
+                        InlineKeyboardButton("👥 Участники", callback_data=f'lobby_players_{game_id}')])
+    
+    keyboard.append([InlineKeyboardButton("🚪 Покинуть комнату", callback_data=f'lobby_leave_{game_id}')])
+    
+    return InlineKeyboardMarkup(keyboard)
+
+def hand_keyboard(cards, game_id):
+    if not cards:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("🃏 Нет карт", callback_data='none')]])
+    
+    keyboard = []
+    row = []
+    
+    for i, card in enumerate(cards):
+        element_data = ELEMENTS.get(card, {'name': card})
+        button_text = f"{element_data['name'][:6]} ({card})"
+        row.append(InlineKeyboardButton(button_text, callback_data=f'hand_{game_id}_{card}_{i}'))
+        
+        if len(row) == 3:
+            keyboard.append(row)
+            row = []
+    
+    if row:
+        keyboard.append(row)
+    
+    keyboard.append([
+        InlineKeyboardButton("🧪 Колбы", callback_data=f'action_flasks_{game_id}'),
+        InlineKeyboardButton("💡 Подсказки", callback_data=f'action_hints_{game_id}')
+    ])
+    keyboard.append([
+        InlineKeyboardButton("🃏 Взять карту", callback_data=f'action_draw_{game_id}'),
+        InlineKeyboardButton("⏭ Завершить ход", callback_data=f'action_end_{game_id}')
+    ])
+    
+    return InlineKeyboardMarkup(keyboard)
+
+def flask_selection_keyboard(game_id, selected_card):
+    keyboard = []
+    for i in range(FLASK_COUNT):
+        keyboard.append([InlineKeyboardButton(f"🧪 Колба {i+1}", callback_data=f'flask_{game_id}_{selected_card}_{i}')])
+    
+    keyboard.append([InlineKeyboardButton("🔙 Отмена", callback_data=f'back_hand_{game_id}')])
+    return InlineKeyboardMarkup(keyboard)
+
+def flasks_for_creation_keyboard(game_id):
+    keyboard = []
+    for i in range(FLASK_COUNT):
+        keyboard.append([InlineKeyboardButton(f"Создать из колбы {i+1}", callback_data=f'create_{game_id}_{i}')])
+    
+    keyboard.append([InlineKeyboardButton("🔙 Назад", callback_data=f'back_game_{game_id}')])
+    return InlineKeyboardMarkup(keyboard)
+
+def public_games_keyboard(games):
+    if not games:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Обновить", callback_data='refresh_games')],
+                                     [InlineKeyboardButton("🔙 Назад", callback_data='back_main')]])
+    
+    keyboard = []
+    for game in games[:5]:
+        btn_text = f"{game['name'][:15]} ({game['player_count']}/6)"
+        keyboard.append([InlineKeyboardButton(btn_text, callback_data=f'join_{game["code"]}')])
+    
+    keyboard.append([InlineKeyboardButton("🔄 Обновить список", callback_data='refresh_games')])
+    keyboard.append([InlineKeyboardButton("🔙 Назад", callback_data='back_main')])
+    
+    return InlineKeyboardMarkup(keyboard)
+
+def back_keyboard(target):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Назад", callback_data=target)]])
+
+# ============ ОСНОВНОЙ КОД БОТА ============
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+
+SELECT_ELEMENT, UPLOAD_PHOTO = range(2)
+
+def is_admin(user_id):
+    return user_id == ADMIN_ID
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    
+    if not is_admin(user_id):
+        await update.message.reply_text("⛔ У вас нет доступа к админ-панели.")
+        return
+    
+    keyboard = admin_menu_keyboard()
+    await update.message.reply_text(
+        "🛠 **Админ-панель**\n\nВыберите действие:",
+        reply_markup=keyboard,
+        parse_mode='Markdown'
+    )
+
+async def admin_images_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    keyboard = admin_elements_keyboard()
+    
+    images = get_all_elements_with_images()
+    status_text = "🖼️ **Управление картинками элементов**\n\n"
+    
+    for element in ELEMENTS.keys():
+        element_name = ELEMENTS[element]['name']
+        if element in images:
+            status_text += f"✅ {element_name} ({element}) - картинка есть\n"
+        else:
+            status_text += f"❌ {element_name} ({element}) - нет картинки\n"
+    
+    status_text += "\nВыберите элемент для изменения:"
+    
+    await query.edit_message_text(status_text, reply_markup=keyboard, parse_mode='Markdown')
+
+async def admin_select_element_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    element = query.data.replace('admin_img_', '')
+    element_name = ELEMENTS.get(element, {}).get('name', element)
+    
+    context.user_data['admin_selected_element'] = element
+    
+    await query.edit_message_text(
+        f"📸 **Изменение картинки для {element_name}**\n\n"
+        f"Символ: `{element}`\n\n"
+        f"Отправьте мне новую картинку для этого элемента.\n"
+        f"Просто пришлите фото как обычное изображение.\n\n"
+        f"Для отмены нажмите /cancel",
+        parse_mode='Markdown'
+    )
+    
+    return UPLOAD_PHOTO
+
+async def admin_photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    
+    if not is_admin(user_id):
+        await update.message.reply_text("⛔ Доступ запрещён.")
+        return ConversationHandler.END
+    
+    photo_file = update.message.photo[-1]
+    telegram_file_id = photo_file.file_id
+    
+    selected_element = context.user_data.get('admin_selected_element')
+    
+    if selected_element:
+        update_element_image(selected_element, telegram_file_id)
+        element_name = ELEMENTS.get(selected_element, {}).get('name', selected_element)
+        
+        await update.message.reply_text(
+            f"✅ **Картинка обновлена!**\n\n"
+            f"Элемент: {element_name} ({selected_element})\n"
+            f"Теперь игроки будут видеть новое изображение.",
+            parse_mode='Markdown'
+        )
+    else:
+        await update.message.reply_text("❌ Ошибка: элемент не выбран.")
+    
+    keyboard = admin_menu_keyboard()
+    await update.message.reply_text("🛠 Админ-панель:", reply_markup=keyboard)
+    
+    return ConversationHandler.END
+
+async def admin_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("❌ Действие отменено.")
+    
+    if is_admin(update.effective_user.id):
+        keyboard = admin_menu_keyboard()
+        await update.message.reply_text("🛠 Админ-панель:", reply_markup=keyboard)
+    
+    return ConversationHandler.END
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    keyboard = main_menu_keyboard()
+    
+    greeting = f"👋 Привет, {user.first_name}!"
+    if is_admin(user.id):
+        greeting += "\n\n🛠 Вы вошли как **администратор**. Используйте /admin"
+    
+    await update.message.reply_text(
+        f"{greeting}\n\n"
+        "🎮 **Химическая Игра**\n"
+        "Создавайте соединения и побеждайте!\n\n"
+        "Выберите действие:",
+        reply_markup=keyboard,
+        parse_mode='Markdown'
+    )
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📚 **Помощь по игре:**\n\n"
+        "🎮 **Как играть:**\n"
+        "1. Создайте или присоединитесь к игре\n"
+        "2. Получите карты с элементами\n"
+        "3. Помещайте элементы в колбы\n"
+        "4. Создавайте химические соединения\n"
+        "5. Набирайте очки быстрее соперников\n\n"
+        "🧪 **Основные команды:**\n"
+        "/start - главное меню\n"
+        "/join КОД - присоединиться по коду\n"
+        "/admin - админ-панель (только для создателя)\n\n"
+        "Все действия можно выполнять через кнопки!",
+        parse_mode='Markdown'
+    )
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    data = query.data
+    user_id = query.from_user.id
+    
+    if data == 'main_menu' or data == 'back_main':
+        keyboard = main_menu_keyboard()
+        await query.edit_message_text(
+            "🎮 **Главное меню**\n\nВыберите действие:",
+            reply_markup=keyboard,
+            parse_mode='Markdown'
+        )
+    
+    elif data == 'main_create':
+        keyboard = game_mode_keyboard()
+        await query.edit_message_text(
+            "⚙️ **Создание игры**\n\nВыберите режим:",
+            reply_markup=keyboard,
+            parse_mode='Markdown'
+        )
+    
+    elif data == 'main_browse':
+        games = get_public_games()
+        
+        if not games:
+            keyboard = public_games_keyboard([])
+            await query.edit_message_text(
+                "🔍 **Открытые комнаты**\n\n"
+                "Сейчас нет открытых игр.\n"
+                "Создайте свою комнату!",
+                reply_markup=keyboard,
+                parse_mode='Markdown'
+            )
+        else:
+            keyboard = public_games_keyboard(games)
+            games_text = "🔍 **Открытые комнаты:**\n\n"
+            for game in games[:5]:
+                games_text += f"🏠 **{game['name']}**\n"
+                games_text += f"   👥 {game['player_count']}/6 игроков\n"
+                games_text += f"   🎯 До {game['target']} очков\n"
+                games_text += f"   🔑 Код: `{game['code']}`\n\n"
+            
+            await query.edit_message_text(games_text, reply_markup=keyboard, parse_mode='Markdown')
+    
+    elif data == 'main_join_code':
+        await query.edit_message_text(
+            "🔑 **Присоединиться по коду**\n\n"
+            "Введите команду:\n"
+            "`/join КОД_КОМНАТЫ`\n\n"
+            "Пример: `/join ABC123`\n\n"
+            "Или нажмите на код в списке комнат.",
+            parse_mode='Markdown'
+        )
+    
+    elif data == 'main_help':
+        await help_command(update, context)
+    
+    elif data.startswith('mode_'):
+        mode = data.replace('mode_', '')
+        mode_name = GAME_MODES.get(mode, {}).get('name', 'Стандартная')
+        
+        context.user_data['create_mode'] = mode
+        keyboard = privacy_keyboard()
+        
+        await query.edit_message_text(
+            f"🔒 **Настройка комнаты**\n\n"
+            f"Режим: {mode_name}\n\n"
+            f"Выберите тип комнаты:",
+            reply_markup=keyboard,
+            parse_mode='Markdown'
+        )
+    
+    elif data in ['privacy_public', 'privacy_private']:
+        is_private = (data == 'privacy_private')
+        mode = context.user_data.get('create_mode', 'standard')
+        
+        game_id, code = create_game(
+            user_id, 
+            game_name=f"Игра от {query.from_user.first_name}",
+            is_private=is_private,
+            mode=mode
+        )
+        
+        privacy_text = "🔒 Приватная" if is_private else "🌍 Публичная"
+        mode_name = GAME_MODES.get(mode, {}).get('name', 'Стандартная')
+        
+        keyboard = game_lobby_keyboard(game_id, is_creator=True)
+        
+        await query.edit_message_text(
+            f"✅ **Комната создана!**\n\n"
+            f"🏠 Название: Игра от {query.from_user.first_name}\n"
+            f"🎮 Режим: {mode_name}\n"
+            f"🔐 Тип: {privacy_text}\n"
+            f"🔑 Код комнаты: `{code}`\n\n"
+            f"**Пригласите друзей:**\n"
+            f"Они могут присоединиться командой:\n"
+            f"`/join {code}`\n\n"
+            f"Когда все готовы, нажмите 'Начать игру'.",
+            reply_markup=keyboard,
+            parse_mode='Markdown'
+        )
+    
+    elif data.startswith('join_'):
+        code = data.replace('join_', '')
+        game_id, message = join_game_by_code(user_id, code)
+        
+        if game_id:
+            keyboard = game_lobby_keyboard(game_id, is_creator=False)
+            await query.edit_message_text(
+                f"✅ **Вы присоединились!**\n\n"
+                f"{message}\n\n"
+                f"Ожидайте, когда создатель начнёт игру.",
+                reply_markup=keyboard,
+                parse_mode='Markdown'
+            )
+        else:
+            keyboard = main_menu_keyboard()
+            await query.edit_message_text(
+                f"❌ **Ошибка**\n\n{message}",
+                reply_markup=keyboard,
+                parse_mode='Markdown'
+            )
+    
+    elif data.startswith('lobby_'):
+        action = data.replace('lobby_', '')
+        
+        if action.startswith('start_'):
+            game_id = int(action.replace('start_', ''))
+            game_info = get_game_info(game_id)
+            
+            if game_info and game_info['creator_id'] == user_id:
+                success = start_game(game_id)
+                if success:
+                    players = game_info['players']
+                    
+                    await query.edit_message_text(
+                        f"🎮 **Игра началась!**\n\n"
+                        f"Участники: {len(players)} игроков\n"
+                        f"Первым ходит игрок {players[0]}\n\n"
+                        f"Каждому роздано по 5 карт.\n"
+                        f"Используйте кнопки для игры.",
+                        parse_mode='Markdown'
+                    )
+                else:
+                    await query.edit_message_text("❌ Не удалось начать игру.")
+        
+        elif action.startswith('code_'):
+            game_id = int(action.replace('code_', ''))
+            game_info = get_game_info(game_id)
+            
+            if game_info:
+                await query.edit_message_text(
+                    f"🔑 **Код комнаты:**\n\n"
+                    f"`{game_info['code']}`\n\n"
+                    f"Дайте этот код друзьям:\n"
+                    f"`/join {game_info['code']}`",
+                    parse_mode='Markdown'
+                )
+    
+    elif data.startswith('hand_'):
+        parts = data.split('_')
+        game_id = int(parts[1])
+        selected_card = parts[2]
+        card_index = int(parts[3])
+        
+        element_name = ELEMENTS.get(selected_card, {}).get('name', selected_card)
+        
+        keyboard = flask_selection_keyboard(game_id, selected_card)
+        
+        image_file_id = get_element_image(selected_card)
+        if image_file_id:
+            await context.bot.send_photo(
+                chat_id=query.message.chat.id,
+                photo=image_file_id,
+                caption=f"🎴 **Вы выбрали:** {element_name} ({selected_card})\n\n"
+                       f"В какую колбу положить?",
+                reply_markup=keyboard
+            )
+            await query.delete_message()
+        else:
+            await query.edit_message_text(
+                f"🎴 **Вы выбрали:** {element_name} ({selected_card})\n\n"
+                f"В какую колбу положить?",
+                reply_markup=keyboard,
+                parse_mode='Markdown'
+            )
+    
+    elif data.startswith('flask_'):
+        parts = data.split('_')
+        game_id = int(parts[1])
+        selected_card = parts[2]
+        flask_index = int(parts[3])
+        
+        success = add_to_flask(game_id, user_id, flask_index, selected_card)
+        
+        if success:
+            cards = get_player_cards(game_id, user_id)
+            keyboard = hand_keyboard(cards, game_id)
+            
+            element_name = ELEMENTS.get(selected_card, {}).get('name', selected_card)
+            flasks = get_flasks(game_id, user_id)
+            flask_elements = flasks.get(flask_index, [])
+            
+            await query.edit_message_text(
+                f"✅ **{element_name}** добавлен в колбу {flask_index+1}!\n\n"
+                f"В колбе теперь {len(flask_elements)} элементов.\n\n"
+                f"Выберите следующую карту:",
+                reply_markup=keyboard,
+                parse_mode='Markdown'
+            )
+        else:
+            await query.edit_message_text(
+                "❌ Колба переполнена! Максимум 5 элементов.\n"
+                "Выберите другую колбу или создайте соединение.",
+                parse_mode='Markdown'
+            )
+    
+    elif data.startswith('action_flasks_') or data.startswith('game_flasks_'):
+        game_id = int(data.split('_')[-1])
+        flasks = get_flasks(game_id, user_id)
+        
+        if not flasks:
+            keyboard = back_keyboard(f'back_game_{game_id}')
+            await query.edit_message_text(
+                "🧪 **Ваши колбы пусты.**\n\n"
+                "Положите карты в колбы, чтобы создавать соединения.",
+                reply_markup=keyboard,
+                parse_mode='Markdown'
+            )
+            return
+        
+        text = "🧪 **Ваши колбы:**\n\n"
+        for i in range(3):
+            elements = flasks.get(i, [])
+            if elements:
+                element_names = [ELEMENTS.get(e, {}).get('name', e) for e in elements]
+                text += f"**Колба {i+1}:** {', '.join(element_names)}\n"
+                
+                compound = check_possible_compound(elements)
+                if compound:
+                    text += f"   → 🎉 Можно создать: **{compound['name']}** (+{compound['points']} очков)\n"
+                text += "\n"
+            else:
+                text += f"**Колба {i+1}:** пусто\n\n"
+        
+        keyboard = flasks_for_creation_keyboard(game_id)
+        await query.edit_message_text(text, reply_markup=keyboard, parse_mode='Markdown')
+    
+    elif data.startswith('create_'):
+        parts = data.split('_')
+        game_id = int(parts[1])
+        flask_index = int(parts[2])
+        
+        flasks = get_flasks(game_id, user_id)
+        elements = flasks.get(flask_index, [])
+        
+        if not elements:
+            await query.edit_message_text("❌ Колба пуста!")
+            return
+        
+        compound = check_possible_compound(elements)
+        
+        if compound:
+            update_score(game_id, user_id, compound['points'])
+            clear_flask(game_id, user_id, flask_index)
+            score = get_score(game_id, user_id)
+            
+            game_info = get_game_info(game_id)
+            if score >= game_info['target_score']:
+                await query.edit_message_text(
+                    f"🎉 **ПОБЕДА!**\n\n"
+                    f"Вы создали: **{compound['name']}**\n"
+                    f"Получено: +{compound['points']} очков\n"
+                    f"Ваш счёт: {score}/{game_info['target_score']}\n\n"
+                    f"🏆 **Вы выиграли игру!**",
+                    parse_mode='Markdown'
+                )
+            else:
+                await query.edit_message_text(
+                    f"🎉 **Соединение создано!**\n\n"
+                    f"Вы создали: **{compound['name']}**\n"
+                    f"Получено: +{compound['points']} очков\n"
+                    f"Ваш счёт: {score}/{game_info['target_score']}\n\n"
+                    f"Колба {flask_index+1} очищена.",
+                    parse_mode='Markdown'
+                )
+        else:
+            await query.edit_message_text(
+                f"❌ **Неизвестное соединение**\n\n"
+                f"Элементы в колбе: {', '.join(elements)}\n"
+                f"Попробуйте другую комбинацию.",
+                parse_mode='Markdown'
+            )
+    
+    elif data.startswith('action_draw_') or data.startswith('game_draw_'):
+        game_id = int(data.split('_')[-1])
+        card = draw_card(game_id, user_id)
+        
+        if card:
+            element_name = ELEMENTS.get(card, {}).get('name', card)
+            cards = get_player_cards(game_id, user_id)
+            keyboard = hand_keyboard(cards, game_id)
+            
+            image_file_id = get_element_image(card)
+            if image_file_id:
+                await context.bot.send_photo(
+                    chat_id=query.message.chat.id,
+                    photo=image_file_id,
+                    caption=f"🃏 **Вы взяли карту:** {element_name} ({card})\n\n"
+                           f"Всего карт в руке: {len(cards)}",
+                    reply_markup=keyboard
+                )
+                await query.delete_message()
+            else:
+                await query.edit_message_text(
+                    f"🃏 **Вы взяли карту:** {element_name} ({card})\n\n"
+                    f"Всего карт в руке: {len(cards)}\n\n"
+                    f"Выберите карту для игры:",
+                    reply_markup=keyboard,
+                    parse_mode='Markdown'
+                )
+        else:
+            await query.edit_message_text("❌ В колоде закончились карты!")
+
+def check_possible_compound(elements):
+    from collections import Counter
+    
+    if not elements:
+        return None
+    
+    element_count = Counter(elements)
+    
+    for compound_id, compound_data in COMPOUNDS.items():
+        required = dict(compound_data['elements'])
+        
+        match = True
+        for element, needed in required.items():
+            if element_count.get(element, 0) < needed:
+                match = False
+                break
+        
+        if match:
+            return {
+                'id': compound_id,
+                'name': compound_data['name'],
+                'points': compound_data['points']
+            }
+    
+    return None
+
+async def join_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Использование: /join КОД_КОМНАТЫ")
+        return
+    
+    code = context.args[0]
+    user_id = update.effective_user.id
+    
+    game_id, message = join_game_by_code(user_id, code)
+    
+    if game_id:
+        keyboard = game_lobby_keyboard(game_id, is_creator=False)
+        await update.message.reply_text(
+            f"✅ {message}",
+            reply_markup=keyboard
+        )
+    else:
+        await update.message.reply_text(f"❌ {message}")
+
+def main():
+    init_db()
+    
+    application = Application.builder().token(BOT_TOKEN).build()
+    
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("admin", admin_command))
+    application.add_handler(CommandHandler("join", join_command))
+    
+    conv_handler = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(admin_select_element_callback, pattern='^admin_img_')
+        ],
+        states={
+            UPLOAD_PHOTO: [
+                MessageHandler(filters.PHOTO & ~filters.COMMAND, admin_photo_handler)
+            ]
+        },
+        fallbacks=[CommandHandler('cancel', admin_cancel)]
+    )
+    application.add_handler(conv_handler)
+    
+    application.add_handler(CallbackQueryHandler(admin_images_callback, pattern='^admin_images$'))
+    application.add_handler(CallbackQueryHandler(admin_command, pattern='^admin_back$'))
+    
+    # Главный обработчик кнопок
+    application.add_handler(CallbackQueryHandler(button_handler))
+    
+    print("=" * 60)
+    print("🎮 ХИМИЧЕСКАЯ ИГРА - ВСЕ В ОДНОМ ФАЙЛЕ")
+    print("=" * 60)
+    print(f"Токен бота: {BOT_TOKEN[:15]}...")
+    print("Особенности:")
+    print("• Полностью кнопочный интерфейс")
+    print("• Админ-панель для загрузки картинок")
+    print("• Приватные и публичные комнаты")
+    print("• Упрощённый набор (10 элементов)")
+    print("=" * 60)
+    print("Ваш ID администратора:", ADMIN_ID)
+    print("Бот запущен! Для остановки нажмите Ctrl+C")
+    print("=" * 60)
+    
+    try:
+        application.run_polling(drop_pending_updates=True)
+    except Exception as e:
+        print(f"❌ Ошибка: {e}")
+
+if __name__ == "__main__":
+    main()
